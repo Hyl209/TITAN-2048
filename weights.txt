@@ -1,0 +1,3 @@
+# game2048 expectimax weights (12 维特征)
+# empty empty_log sum max mono_lr mono_ud smooth merge corner snake holes dist
+0.775338 0.236018 -0.565238 1.124986 0.581578 1.514932 0.811298 1.926418 1.400687 0.862580 0.329325 0.099608

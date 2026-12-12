@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target
+*.exe
+*.pdb
+*.rlib
+
+# Model weights (262 MB each — regenerate with the training commands in README)
+*.bin
+*.bin.best
+
+# scratch
+*.tmp

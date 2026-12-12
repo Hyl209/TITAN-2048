@@ -1,156 +1,169 @@
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Русский](README.ru.md) · [Español](README.es.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Português](README.pt-BR.md)
+
 # TITAN-2048
 
-**一个零依赖的 Rust 2048 引擎，和一个从零自学、能稳定打出 8192 的 AI。**
+**A zero-dependency 2048 engine in Rust, and an AI that taught itself to reach 8192.**
 
-没有 rand，没有 serde，没有 clap，没有 rayon。一个 `u64` 装下整张棋盘，一张编译期生成的 65536 项查找表，一个 6-tuple 价值网络，和一条把所有捷径都试错的证据链。
+No rand, no serde, no clap, no rayon. One `u64` holds the whole board, a 65536-entry lookup table is generated at compile time, a 6-tuple value network is learned from scratch, and a chain of evidence shows every shortcut we tried and failed.
 
 ```
-到 1024 / 2048 / 4096 : 100% / 100% / 100%
-到 8192              : 48.4%  (128 局 / 4 个种子 / ±4.4%)
-到 16384             : 0%     <- 这就是故事开始的地方
+1024 / 2048 / 4096 : 100% / 100% / 100%
+8192               : 48.4%  (128 games / 4 seeds / ±4.4%)
+16384              : 0%     <- this is where the story begins
 ```
 
 | | |
 |---|---|
-| 语言 | Rust 2021，**零第三方依赖** |
-| 引擎 | 4 bit/格位板 + 编译期行表（一次移动 = 4 次查表 + 位运算） |
-| 搜索 | expectimax，depth 3 + 自适应加深，2^21 直接映射置换表 |
-| 模型 | 6-tuple 网络，**68,747,264** 个参数，275 MB |
-| 训练 | TD(0) afterstate + deep-policy，1240 万局自我对弈 |
-| 评测 | 128 局 / 4 种子（单种子样本会骗你，见下文） |
-| 依赖数 | **0** |
+| Language | Rust 2021, **zero third-party dependencies** |
+| Engine | 4 bit per cell bitboard + compile-time row tables (one move = 4 lookups + bit ops) |
+| Search | expectimax, depth 3 with adaptive deepening, 2^21 direct-mapped transposition table |
+| Model | 6-tuple network, **68,747,264** parameters, 275 MB |
+| Training | TD(0) afterstate + deep-policy, 12.4M self-play games |
+| Evaluation | 128 games / 4 seeds (a single seed will lie to you — see below) |
+| Dependencies | **0** |
 
-## 为什么值得看
+## Why look at this
 
-**1. 引擎是纯位运算的。** 整张棋盘压进一个 `u64`，每格 4 bit 存 log2 值。行移动的结果在**编译期**打成表：向右 = nibble 反转 + 查表 + 反转，上下 = nibble 矩阵转置 + 左右 + 转置。一次移动的成本是几次位运算加四次内存读。
+**1. The engine is pure bit twiddling.** The whole board fits in one `u64`, 4 bits per cell holding the log2 tile value. Row moves are precomputed at compile time: moving right is nibble-reverse + lookup + reverse, moving up/down is a nibble matrix transpose + left/right + transpose back. One move costs a handful of bit ops and four memory reads.
 
-**2. AI 是自己学出来的。** 价值函数 = 29 张查表的和：
-
-```
-V(board) = sum(25 个 4-tuple 表) + sum(4 个 6-tuple 表)
-
-4-tuple : 行 / 列 / 2x2 方块 / 对角 / L 形     每张 65,536 项
-6-tuple : 3x2 块                             每张 16,777,216 项
-```
-
-全部由 TD 学习从随机初始化训练得到——代码里没有一行人写的"角上放最大块"规则。
-
-**3. 我们把所有捷径都试错，并留下了记录。** 13 条负面结论写在文末，每条都有实测数据。那一节比正文更能说明这套东西的边界在哪。
-
-## 架构
+**2. The AI taught itself.** The value function is a sum of 29 lookup tables:
 
 ```
-                 u64 棋盘 (16 x 4bit)
+V(board) = sum(25 x 4-tuple tables) + sum(4 x 6-tuple tables)
+
+4-tuple : rows / columns / 2x2 blocks / diagonals / L-shapes   65,536 entries each
+6-tuple : 3x2 blocks                                          16,777,216 entries each
+```
+
+All of it learned by TD from random initialisation — there is not a single hand-written rule like "keep the largest tile in a corner" anywhere in the code.
+
+**3. We tried every shortcut and documented the failures.** 13 measured negative results live at the bottom of this file. That section says more about the boundaries of this approach than the rest of the README.
+
+## Architecture
+
+```
+                 u64 board (16 x 4bit)
                         |
                         v
         +-----------------------------------+
-        |  ROW_LEFT[65536]   编译期查表     |----> 新棋盘 + 得分
+        |  ROW_LEFT[65536]  compile-time    |----> new board + score
         +-----------------------------------+
                         |
                         v
         +-----------------------------------+
         |  expectimax                       |
-        |  max  <->  chance                 |   depth 3 (+ 空位<=2 时 +1)
-        |  TT 2^21 直接映射                  |
+        |  max  <->  chance                 |   depth 3 (+1 when empties <= 2)
+        |  TT 2^21 direct-mapped            |
         +-----------------------------------+
-                        | 叶子
+                        | leaf
                         v
         +-----------------------------------+
-        |  6-tuple network   29 张表         |   68.7M 参数
-        |  TD(0) afterstate  1240 万局       |
+        |  6-tuple network   29 tables      |   68.7M params
+        |  TD(0) afterstate  12.4M games    |
         +-----------------------------------+
 ```
 
-## 快速开始
+## Quick start
 
 ```bash
 cargo build --release
 
-# 人类玩（w/a/s/d + 回车）
+# play it yourself (w/a/s/d + Enter)
 ./target/release/game2048 play
 
-# 看 AI 打
+# watch the AI
 ./target/release/game2048 watch --net ntuple6j.bin.best --depth 3 --delay 30
 
-# 评测（低负载；机器空闲时把 threads 提到 16、tt-bits 提到 21）
+# benchmark (low load; use --threads 16 --tt-bits 21 on an idle machine)
 ./target/release/game2048 bench --games 32 --depth 3 --adaptive \
     --net ntuple6j.bin.best --threads 6 --tt-bits 19
 
-# 导出一整局回放成自包含网页
+# export a full game as a self-contained HTML replay
 ./target/release/game2048 replay --depth 3 --net ntuple6j.bin.best \
     --seed 2024 --out replay.html
 ```
 
-> 模型权重（262 MB）不入库。用下面的训练命令可以复现，或用 Release 附件分发。
+> Model weights (262 MB) are not in the repo. Grab them from the Release page, or retrain with the commands below.
 
-## 训练
+## Training
 
-四条路线，从最朴素到最能打：
+Four approaches, from naive to working:
 
-| # | 方法 | 规模 | 8192 |
+| # | Method | Scale | 8192 |
 |---|---|---|---|
-| 1 | 12 维手工特征 + CEM（进化策略） | — | 0% |
-| 2 | 4-tuple 网络 + TD | 25 张表 / 1100 万局 | 41% |
-| 3 | 6-tuple 网络 + TD | 4 张表 / 1000 万局 | 44% |
-| 4 | **+ deep-policy**（关键局面用搜索选动作） | 6-tuple / +240 万局 | **48.4%** |
+| 1 | 12 hand-made features + CEM (evolution strategy) | — | 0% |
+| 2 | 4-tuple network + TD | 25 tables / 11M games | 41% |
+| 3 | 6-tuple network + TD | 4 tables / 10M games | 44% |
+| 4 | **+ deep-policy** (search-guided actions on critical positions) | 6-tuple / +2.4M games | **48.4%** |
 
 ```bash
-# 6-tuple 训练（满载 16 线程）
+# 6-tuple training (16 threads, full load)
 ./target/release/game2048 learn --threads 16 --rounds 120 --games 1250 \
     --alpha 0.006 --net ntuple6j.bin.best --out ntuple6n.bin \
     --start-prob 0.35 --pool-min-tile 2048 --deep-policy
 ```
 
-训练器自己实现了：**持久 worker + 分块权重同步**（单网络 275 MB，不能每轮 clone）、**热路径裸指针 + 值复用**、**深度课程池**（用一步期望搜索生成 2048+ 局面作为训练起点）、**验证集检查点**。
+The trainer implements its own **persistent workers + block-wise weight sync** (275 MB per network, cloning it every round is not an option), **raw-pointer hot path with value reuse**, a **deep curriculum pool** (boards with a 2048+ tile collected by one-step expectimax), and **search-based checkpoint selection**.
 
-## 评估方法论（这一节比数字重要）
+## Evaluation methodology (this section matters more than the numbers)
 
-2048 的方差大到会骗人。同一份权重：
+2048 has enough variance to fool you. Same weights, different seeds:
 
-| 种子 | 局数 | 到 8192 |
+| seed | games | reached 8192 |
 |---|---:|---:|
 | seed 1 | 32 | 66% |
 | seed 2 | 32 | 47% |
 | seed 3 | 32 | 47% |
 | seed 4 | 32 | 34% |
-| **合并** | **128** | **48.4% ± 4.4%** |
+| **merged** | **128** | **48.4% ± 4.4%** |
 
-单次 16 局的误差约 ±12 个点。任何"提升了 5 个点"的结论，在 16 局样本里都是噪声。所以本项目所有结论都用 **128 局 / 4 种子**。
+16 games carry roughly ±12 points of error. Any claim of "we gained 5 points" is noise at that sample size. Every result in this repo uses **128 games / 4 seeds**.
 
-## 墓志铭：13 条被实测否决的路线
+## Epitaph: 13 measured dead ends
 
-这一节是给后来者的地图——每个坑我们都踩过。
+This is the map for whoever comes next — we walked into every one of these.
 
-1. **加深搜索无效**：depth 4 与 depth 3 等价（44% vs 48%，且慢 30 倍）。
-2. **加训练量无效**：峰值在 240 万局，之后每多训一段掉 6~15 点（四次独立验证）。
-3. **真 expert iteration 会崩**：搜索值当 TD target，V 被 max 算子推高，贪心从 6 万掉到 1.4 万。
-4. **目标网络（Double-DQN）无改善**。
-5. **集成无效**：快照 31%、双种子 38%。
-6. **7-tuple 热启动冲突**：加 2 GB 的表，贪心 68,000 → 40,000~54,000。
-7. **7-tuple 从零训练太慢**：94 万局贪心卡在 5,000。
-8. **Monte-Carlo chance 采样更差**：depth 4 + 采样 4 只有 44%，还慢 3 倍。
-9. **6-tuple 扩表（热启动）冲突**：只加 134 MB 也把贪心打到 31,000。
-10. **6-tuple 扩表（从零）停滞**：640 万局贪心 5,000~7,500。
-11. **n-step TD 守不住基线**：48,000~51,500 vs 基线 68,000。
-12. **高块课程（4096+）同样退化**。
-13. **评测口径本身**：16 局 ±12 点、64 局 ±8 点，必须 128 局。
+1. **Deeper search does not help**: depth 4 equals depth 3 (44% vs 48%) at 30x the cost.
+2. **More training does not help**: the peak is at 2.4M games; every further run loses 6-15 points (verified four times).
+3. **Real expert iteration collapses**: using search values as TD targets pushes V up through the max operator; greedy score drops from 60k to 14k.
+4. **Target network (Double-DQN style) does nothing.**
+5. **Ensembling does nothing**: snapshot ensemble 31%, two-seed ensemble 38%.
+6. **7-tuple warm start conflicts**: adding a 2 GB table drops greedy from 68,000 to 40,000-54,000.
+7. **7-tuple from scratch is too slow**: 940k games and greedy is still stuck at 5,000.
+8. **Monte-Carlo chance sampling is worse**: depth 4 with 4 samples scores 44% and is 3x slower.
+9. **6-tuple table extension (warm start) conflicts**: only +134 MB still knocks greedy down to 31,000.
+10. **6-tuple table extension (from scratch) stalls**: 6.4M games, greedy 5,000-7,500.
+11. **n-step TD cannot hold the baseline**: 48,000-51,500 vs the 68,000 baseline.
+12. **High-tile curriculum (4096+) degrades just the same.**
+13. **The evaluation protocol itself**: 16 games ±12 points, 64 games ±8 points — you need 128.
 
-它们背后是同一个机制：**TD(0) + 表式求和网络的收敛点很脆**。V 是所有表的和，任何改变参数化、改变 target、加大学习率的操作，都会把它推离平衡点。这也是为什么"扩表"只有"从零训练"一条路，而那条路需要 64 GB 内存和上亿局样本。
+They all share one mechanism: **the fixed point of TD(0) on a sum-of-tables network is fragile**. V is the sum of every table, so any change to the parameterisation, the target, or the learning rate pushes it off the equilibrium. That is why extending the network only works from scratch — and that path needs 64 GB of RAM and hundreds of millions of games.
+
+## The wall we hit: 32 GB of RAM
+
+7-tuple is the only remaining path with upside, but it needs 64 GB:
+
+- one 7-tuple network is 2.3 GB (two 1 GB tables);
+- 16 training threads x 2.3 GB is about 37 GB;
+- this machine has 32 GB, so we could only run 5 threads (18 GB, ~2400 games/s);
+- at that speed 30M games take 5+ hours, and even 6.4M games from scratch left the greedy score stuck at 5,000.
+
+**The project is blocked by memory, not by method.**
 
 ## Roadmap
 
-- [x] 位板引擎 + 编译期查表（18 个单元测试）
-- [x] expectimax + 自适应深度 + 置换表
-- [x] 线性特征 + CEM（8192 为 0%）
-- [x] 4-tuple / 6-tuple + TD（41% → 44%）
-- [x] deep-policy 训练（48.4%）
-- [x] 7-tuple 实现（`--n7`）
-- [ ] 7-tuple 从零训练（需要 64 GB 机器 / 1~2 亿局）
+- [x] Bitboard engine + compile-time lookup tables (18 unit tests)
+- [x] expectimax + adaptive depth + transposition table
+- [x] Linear features + CEM (0% at 8192)
+- [x] 4-tuple / 6-tuple + TD (41% -> 44%)
+- [x] deep-policy training (48.4%)
+- [x] 7-tuple implementation (`--n7`)
+- [ ] 7-tuple training from scratch (needs 64 GB / 100-200M games)
 - [ ] 16384
 
-## 许可
+## License
 
-随便用。玩得开心。
+Do whatever you want. Have fun.
 
 ---
 
